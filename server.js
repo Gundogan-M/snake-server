@@ -22,6 +22,28 @@ const START_COUNTDOWN_MS = 3000;
 const REMATCH_TTL_MS = 45000;
 const HEARTBEAT_MS = 25000;
 
+// === CHAT SAFETY: Profanity Filter, Rate Limit & Reports ===
+const CHAT_MIN_INTERVAL_MS = 1200;
+const CHAT_BURST_MAX = 6;
+const CHAT_BURST_WINDOW_MS = 10000;
+const userReports = [];
+const BAD_WORDS_RE = /\b(amk|aq|sik|siktir|orospu|oç|piç|yarak|yarrak|göt|ibne|puşt|pezevenk|fuck|fucking|shit|bitch|asshole|nigger|faggot|slut|whore)\b/gi;
+
+function filterChatText(raw) {
+  return String(raw || '').trim().slice(0, 140).replace(BAD_WORDS_RE, '***');
+}
+
+function checkChatRateLimit(ws) {
+  const now = Date.now();
+  if (!ws.chatTimestamps) ws.chatTimestamps = [];
+  if (ws.lastChatAt && now - ws.lastChatAt < CHAT_MIN_INTERVAL_MS) return false;
+  ws.chatTimestamps = ws.chatTimestamps.filter((ts) => now - ts < CHAT_BURST_WINDOW_MS);
+  if (ws.chatTimestamps.length >= CHAT_BURST_MAX) return false;
+  ws.lastChatAt = now;
+  ws.chatTimestamps.push(now);
+  return true;
+}
+
 const rooms = new Map();
 const matchQueue = [];
 let clientSeq = 0;
@@ -94,7 +116,10 @@ function makePlayer(ws, slot) {
     dirQueue: [],
     score: 0,
     apples: 0,
-    alive: true
+    alive: true,
+    boostUntil: 0,
+    shield: false,
+    nextStepAt: 0
   };
 }
 
@@ -117,13 +142,14 @@ function spawnApple(room) {
   room.apple = { x: 14, y: 13 };
 }
 
-function createRoom(hostSocket) {
+function createRoom(hostSocket, passWalls = false) {
   const code = generateRoomCode();
   const room = {
     code,
     status: 'waiting', // waiting | playing | finished
     tick: 0,
     startAt: 0,
+    passWalls: !!passWalls,
     obstacles: [],
     apple: { x: 14, y: 13 },
     interval: null,
@@ -141,6 +167,7 @@ function serializeState(room) {
   return {
     tick: room.tick,
     apple: room.apple,
+    passWalls: !!room.passWalls,
     obstacles: room.obstacles,
     players: room.players.map((p) => (p ? {
       slot: p.slot,
@@ -181,6 +208,7 @@ function startMatch(room, isRematch = false) {
       slot: idx,
       grid: GRID,
       targetApples: TARGET_APPLES,
+      passWalls: !!room.passWalls,
       countdownSec: Math.round(START_COUNTDOWN_MS / 1000),
       opponentName: opp?.name || 'Opponent',
       opponentProfile: opp?.profile || null,
@@ -199,6 +227,7 @@ function finishMatch(room, winnerSlot, reason, allowRematch = true) {
   room.interval = null;
   room.rematchVotes.clear();
 
+  const winnerName = (winnerSlot === 0 || winnerSlot === 1) ? (room.players[winnerSlot]?.name || '') : '';
   const finalState = serializeState(room);
   room.players.forEach((p) => {
     if (!p) return;
@@ -206,6 +235,7 @@ function finishMatch(room, winnerSlot, reason, allowRematch = true) {
       type: 'MATCH_END',
       roomCode: room.code,
       winnerSlot,
+      winnerName,
       youWon: p.slot === winnerSlot,
       reason,
       state: finalState
@@ -258,14 +288,19 @@ function stepRoom(room) {
       const next = p.dirQueue.shift();
       if (!isOpposite(next, p.dir)) p.dir = next;
     }
-    return {
-      x: p.snake[0].x + p.dir.x,
-      y: p.snake[0].y + p.dir.y
-    };
+    let nx = p.snake[0].x + p.dir.x;
+    let ny = p.snake[0].y + p.dir.y;
+    if (room.passWalls) {
+      nx = (nx + GRID) % GRID;
+      ny = (ny + GRID) % GRID;
+    }
+    return { x: nx, y: ny };
   });
 
   if (nextHeads[0].x === nextHeads[1].x && nextHeads[0].y === nextHeads[1].y) {
-    const winner = p0.apples === p1.apples ? -1 : (p0.apples > p1.apples ? 0 : 1);
+    let winner = -1;
+    if (p0.score !== p1.score) winner = p0.score > p1.score ? 0 : 1;
+    else if (p0.apples !== p1.apples) winner = p0.apples > p1.apples ? 0 : 1;
     finishMatch(room, winner, winner === -1 ? 'DRAW_HEAD_ON' : 'HEAD_ON');
     return;
   }
@@ -274,7 +309,7 @@ function stepRoom(room) {
   [p0, p1].forEach((p, idx) => {
     const h = nextHeads[idx];
     const other = room.players[1 - idx];
-    const outOfBounds = h.x < 0 || h.y < 0 || h.x >= GRID || h.y >= GRID;
+    const outOfBounds = !room.passWalls && (h.x < 0 || h.y < 0 || h.x >= GRID || h.y >= GRID);
     const hitSelf = p.snake.some((seg) => seg.x === h.x && seg.y === h.y);
     const hitOther = other.snake.some((seg) => seg.x === h.x && seg.y === h.y);
     const hitObstacle = room.obstacles.some((o) => o.x === h.x && o.y === h.y);
@@ -335,10 +370,102 @@ function removeFromQueue(ws) {
   if (idx !== -1) matchQueue.splice(idx, 1);
 }
 
-const server = http.createServer((req, res) => {
+// Optional Google Play Billing server-side verification helper (loads only when env vars + googleapis exist)
+const PLAY_PACKAGE_NAME = process.env.PACKAGE_NAME || '';
+let playPublisherClient = null;
+function getPlayPublisher() {
+  if (playPublisherClient) return playPublisherClient;
+  const rawCreds = process.env.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON;
+  if (!rawCreds || !PLAY_PACKAGE_NAME) return null;
+  try {
+    const { google } = require('googleapis');
+    const credentials = JSON.parse(rawCreds);
+    const auth = new google.auth.GoogleAuth({
+      credentials,
+      scopes: ['https://www.googleapis.com/auth/androidpublisher']
+    });
+    playPublisherClient = google.androidpublisher({ version: 'v3', auth });
+    return playPublisherClient;
+  } catch (err) {
+    console.warn('Google Play Billing client init skipped:', err.message);
+    return null;
+  }
+}
+
+function readJsonBody(req, maxBytes = 8192) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+      if (body.length > maxBytes) { reject(new Error('BODY_TOO_LARGE')); req.destroy(); }
+    });
+    req.on('end', () => {
+      try { resolve(JSON.parse(body || '{}')); } catch (_) { reject(new Error('INVALID_JSON')); }
+    });
+    req.on('error', reject);
+  });
+}
+
+function setCorsHeaders(res) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+}
+
+const server = http.createServer(async (req, res) => {
+  setCorsHeaders(res);
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
   if (req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, rooms: rooms.size, queued: matchQueue.length }));
+    res.end(JSON.stringify({ ok: true, rooms: rooms.size, queued: matchQueue.length, billingReady: !!getPlayPublisher(), reports: userReports.length }));
+    return;
+  }
+  if (req.url === '/verify-purchase' && req.method === 'POST') {
+    try {
+      const { productId, purchaseToken } = await readJsonBody(req);
+      if (!productId || !purchaseToken) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'MISSING_FIELDS' }));
+        return;
+      }
+      const publisher = getPlayPublisher();
+      if (!publisher) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'BILLING_NOT_CONFIGURED' }));
+        return;
+      }
+      const check = await publisher.purchases.products.get({
+        packageName: PLAY_PACKAGE_NAME,
+        productId: String(productId),
+        token: String(purchaseToken)
+      });
+      const data = check.data || {};
+      // purchaseState: 0 = Purchased
+      if (data.purchaseState !== 0) {
+        res.writeHead(402, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'NOT_PURCHASED', purchaseState: data.purchaseState }));
+        return;
+      }
+      let acknowledged = data.acknowledgementState === 1;
+      if (!acknowledged) {
+        await publisher.purchases.products.acknowledge({
+          packageName: PLAY_PACKAGE_NAME,
+          productId: String(productId),
+          token: String(purchaseToken),
+          requestBody: {}
+        });
+        acknowledged = true;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, productId: String(productId), acknowledged }));
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'VERIFY_FAILED', detail: err.message }));
+    }
     return;
   }
   res.writeHead(404);
@@ -397,8 +524,8 @@ wss.on('connection', (ws) => {
       case 'CREATE_ROOM': {
         removeFromQueue(ws);
         if (ws.roomCode) cleanupRoom(ws.roomCode);
-        const room = createRoom(ws);
-        sendJson(ws, { type: 'ROOM_WAITING', roomCode: room.code, slot: 0 });
+        const room = createRoom(ws, !!msg.passWalls);
+        sendJson(ws, { type: 'ROOM_WAITING', roomCode: room.code, slot: 0, passWalls: room.passWalls });
         break;
       }
 
@@ -430,7 +557,7 @@ wss.on('connection', (ws) => {
         }
         if (matchQueue.length > 0) {
           const host = matchQueue.shift();
-          const room = createRoom(host);
+          const room = createRoom(host, false);
           ws.roomCode = room.code;
           ws.slot = 1;
           room.players[1] = makePlayer(ws, 1);
@@ -523,9 +650,30 @@ wss.on('connection', (ws) => {
         break;
       }
 
+      case 'REPORT_USER': {
+        const reportedName = String(msg.reportedName || '').trim().slice(0, 24);
+        if (!reportedName) return;
+        const entry = {
+          ts: new Date().toISOString(),
+          reporter: ws.playerName,
+          reported: reportedName,
+          roomCode: String(msg.roomCode || ws.roomCode || ''),
+          reason: String(msg.reason || 'Uygunsuz davranış').slice(0, 80)
+        };
+        userReports.push(entry);
+        if (userReports.length > 200) userReports.shift();
+        console.log('[REPORT_USER]', JSON.stringify(entry));
+        sendJson(ws, { type: 'REPORT_RECEIVED', reportedName });
+        break;
+      }
+
       case 'ROOM_CHAT':
       case 'CHAT': {
-        const text = String(msg.text || '').trim().slice(0, 140);
+        if (!checkChatRateLimit(ws)) {
+          sendJson(ws, { type: 'ERROR', code: 'CHAT_RATE_LIMIT' });
+          return;
+        }
+        const text = filterChatText(msg.text);
         if (!text) return;
         const payload = {
           type: msg.type,
