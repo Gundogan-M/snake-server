@@ -45,6 +45,10 @@ function checkChatRateLimit(ws) {
 }
 
 const rooms = new Map();
+const lobbies = new Map();
+const LOBBY_MAX_PLAYERS = 10;
+const LOBBY_IDLE_MS = 30 * 60 * 1000; // 30 dk hareketsizlikte otomatik kapat
+const LOBBY_SWEEP_MS = 60 * 1000;
 const matchQueue = [];
 let clientSeq = 0;
 
@@ -58,7 +62,7 @@ const DIRS = {
 function generateRoomCode() {
   for (let i = 0; i < 100; i++) {
     const code = `SNK-${Math.floor(1000 + Math.random() * 9000)}`;
-    if (!rooms.has(code)) return code;
+    if (!rooms.has(code) && !lobbies.has(code)) return code;
   }
   return `SNK-${Date.now().toString().slice(-4)}`;
 }
@@ -142,14 +146,115 @@ function spawnApple(room) {
   room.apple = { x: 14, y: 13 };
 }
 
-function createRoom(hostSocket, passWalls = false) {
+function serializeLobby(lobby, includePassword = false) {
+  const members = [];
+  for (const m of lobby.members.values()) {
+    members.push({
+      id: m.id,
+      name: m.name,
+      profile: m.profile || null,
+      status: m.status || 'idle',
+      isHost: m.id === lobby.hostId
+    });
+  }
+  return {
+    code: lobby.code,
+    name: lobby.name || '',
+    hasPassword: !!lobby.password,
+    password: includePassword ? lobby.password : '',
+    hostId: lobby.hostId,
+    maxPlayers: LOBBY_MAX_PLAYERS,
+    memberCount: members.length,
+    passWalls: !!lobby.passWalls,
+    lastActiveAt: lobby.lastActiveAt,
+    members,
+    chat: lobby.chat.slice(-30)
+  };
+}
+
+function broadcastLobbyState(lobby) {
+  if (!lobby) return;
+  for (const m of lobby.members.values()) {
+    sendJson(m.ws, {
+      type: 'LOBBY_STATE',
+      youId: m.id,
+      lobby: serializeLobby(lobby, !!lobby.password)
+    });
+  }
+}
+
+function setLobbyMemberStatus(ws, status) {
+  if (!ws || !ws.lobbyCode) return;
+  const lobby = lobbies.get(ws.lobbyCode);
+  if (!lobby) {
+    ws.lobbyCode = null;
+    return;
+  }
+  const m = lobby.members.get(ws.clientId);
+  if (!m) return;
+  m.status = status === 'playing' ? 'playing' : 'idle';
+  lobby.lastActiveAt = Date.now();
+  broadcastLobbyState(lobby);
+}
+
+function closeLobby(code, reason = 'HOST_CLOSED') {
+  const lobby = lobbies.get(code);
+  if (!lobby) return;
+  for (const m of lobby.members.values()) {
+    if (m.ws && m.ws.lobbyCode === code) m.ws.lobbyCode = null;
+    sendJson(m.ws, { type: 'LOBBY_CLOSED', roomCode: code, reason });
+  }
+  lobbies.delete(code);
+}
+
+function leaveLobby(ws) {
+  if (!ws || !ws.lobbyCode) return;
+  const code = ws.lobbyCode;
+  const lobby = lobbies.get(code);
+  ws.lobbyCode = null;
+  if (!lobby) return;
+  lobby.members.delete(ws.clientId);
+  // Drop pending duel invites involving this player
+  for (const [invId, inv] of lobby.pendingDuels.entries()) {
+    if (inv.fromId === ws.clientId || inv.toId === ws.clientId) {
+      lobby.pendingDuels.delete(invId);
+    }
+  }
+  if (lobby.members.size === 0) {
+    lobbies.delete(code);
+    return;
+  }
+  if (lobby.hostId === ws.clientId) {
+    const nextHost = lobby.members.values().next().value;
+    if (nextHost) lobby.hostId = nextHost.id;
+  }
+  lobby.lastActiveAt = Date.now();
+  broadcastLobbyState(lobby);
+}
+
+// Periodically close idle lobbies
+const lobbySweepTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [code, lobby] of lobbies.entries()) {
+    if (now - lobby.lastActiveAt >= LOBBY_IDLE_MS) {
+      closeLobby(code, 'INACTIVE');
+    }
+  }
+}, LOBBY_SWEEP_MS);
+lobbySweepTimer.unref?.();
+
+function createRoom(hostSocket, passWalls = false, password = '', roomName = '') {
   const code = generateRoomCode();
+  const cleanPassword = String(password || '').trim().slice(0, 16);
+  const cleanName = String(roomName || '').trim().slice(0, 28);
   const room = {
     code,
+    name: cleanName,
     status: 'waiting', // waiting | playing | finished
     tick: 0,
     startAt: 0,
     passWalls: !!passWalls,
+    password: cleanPassword,
     obstacles: [],
     apple: { x: 14, y: 13 },
     interval: null,
@@ -199,6 +304,8 @@ function startMatch(room, isRematch = false) {
   spawnApple(room);
 
   const initialState = serializeState(room);
+  room.players.forEach((p) => { if (p && p.ws) setLobbyMemberStatus(p.ws, 'playing'); });
+
   room.players.forEach((p, idx) => {
     if (!p) return;
     const opp = room.players[1 - idx];
@@ -229,6 +336,8 @@ function finishMatch(room, winnerSlot, reason, allowRematch = true) {
 
   const winnerName = (winnerSlot === 0 || winnerSlot === 1) ? (room.players[winnerSlot]?.name || '') : '';
   const finalState = serializeState(room);
+  room.players.forEach((p) => { if (p && p.ws) setLobbyMemberStatus(p.ws, 'idle'); });
+
   room.players.forEach((p) => {
     if (!p) return;
     sendJson(p.ws, {
@@ -264,6 +373,7 @@ function cleanupRoom(code) {
     if (p && p.ws && p.ws.roomCode === code) {
       p.ws.roomCode = null;
       p.ws.slot = null;
+      setLobbyMemberStatus(p.ws, 'idle');
     }
   });
   rooms.delete(code);
@@ -421,7 +531,7 @@ const server = http.createServer(async (req, res) => {
   }
   if (req.url === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, rooms: rooms.size, queued: matchQueue.length, billingReady: !!getPlayPublisher(), reports: userReports.length }));
+    res.end(JSON.stringify({ ok: true, rooms: rooms.size, lobbies: lobbies.size, queued: matchQueue.length, billingReady: !!getPlayPublisher(), reports: userReports.length }));
     return;
   }
   if (req.url === '/verify-purchase' && req.method === 'POST') {
@@ -492,6 +602,7 @@ wss.on('close', () => clearInterval(heartbeatTimer));
 wss.on('connection', (ws) => {
   ws.clientId = `c_${++clientSeq}`;
   ws.roomCode = null;
+  ws.lobbyCode = null;
   ws.slot = null;
   ws.playerName = 'Player';
   ws.playerProfile = null;
@@ -521,11 +632,212 @@ wss.on('connection', (ws) => {
         break;
       }
 
+      case 'LOBBY_CREATE': {
+        removeFromQueue(ws);
+        if (ws.lobbyCode) leaveLobby(ws);
+        const code = generateRoomCode();
+        const lobbyPw = String(msg.password || '').trim().slice(0, 16);
+        const lobbyName = String(msg.roomName || '').trim().slice(0, 28);
+        const now = Date.now();
+        const lobby = {
+          code,
+          name: lobbyName,
+          password: lobbyPw,
+          hostId: ws.clientId,
+          maxPlayers: LOBBY_MAX_PLAYERS,
+          passWalls: !!msg.passWalls,
+          createdAt: now,
+          lastActiveAt: now,
+          members: new Map(),
+          chat: [],
+          pendingDuels: new Map()
+        };
+        lobby.members.set(ws.clientId, {
+          ws,
+          id: ws.clientId,
+          name: ws.playerName,
+          profile: ws.playerProfile,
+          status: ws.roomCode ? 'playing' : 'idle'
+        });
+        ws.lobbyCode = code;
+        lobbies.set(code, lobby);
+        broadcastLobbyState(lobby);
+        break;
+      }
+
+      case 'LOBBY_JOIN': {
+        removeFromQueue(ws);
+        const code = String(msg.roomCode || '').trim().toUpperCase();
+        const lobby = lobbies.get(code);
+        if (!lobby) {
+          sendJson(ws, { type: 'ERROR', code: 'ROOM_UNAVAILABLE' });
+          return;
+        }
+        if (lobby.members.size >= LOBBY_MAX_PLAYERS && !lobby.members.has(ws.clientId)) {
+          sendJson(ws, { type: 'ERROR', code: 'LOBBY_FULL' });
+          return;
+        }
+        if (lobby.password) {
+          const enteredPw = String(msg.password || '').trim().slice(0, 16);
+          if (enteredPw !== lobby.password) {
+            sendJson(ws, { type: 'ERROR', code: 'WRONG_PASSWORD' });
+            return;
+          }
+        }
+        if (ws.lobbyCode && ws.lobbyCode !== code) leaveLobby(ws);
+        ws.lobbyCode = code;
+        lobby.members.set(ws.clientId, {
+          ws,
+          id: ws.clientId,
+          name: ws.playerName,
+          profile: ws.playerProfile,
+          status: ws.roomCode ? 'playing' : 'idle'
+        });
+        lobby.lastActiveAt = Date.now();
+        broadcastLobbyState(lobby);
+        break;
+      }
+
+      case 'LOBBY_LEAVE': {
+        leaveLobby(ws);
+        sendJson(ws, { type: 'LOBBY_CLOSED', reason: 'LEFT' });
+        break;
+      }
+
+      case 'LOBBY_CLOSE': {
+        const lobby = ws.lobbyCode ? lobbies.get(ws.lobbyCode) : null;
+        if (!lobby) return;
+        if (lobby.hostId !== ws.clientId) {
+          sendJson(ws, { type: 'ERROR', code: 'NOT_HOST' });
+          return;
+        }
+        closeLobby(lobby.code, 'HOST_CLOSED');
+        break;
+      }
+
+      case 'LOBBY_KICK': {
+        const lobby = ws.lobbyCode ? lobbies.get(ws.lobbyCode) : null;
+        if (!lobby) return;
+        if (lobby.hostId !== ws.clientId) {
+          sendJson(ws, { type: 'ERROR', code: 'NOT_HOST' });
+          return;
+        }
+        const targetId = String(msg.targetId || '');
+        if (!targetId || targetId === ws.clientId) return;
+        const target = lobby.members.get(targetId);
+        if (!target) return;
+        lobby.members.delete(targetId);
+        if (target.ws && target.ws.lobbyCode === lobby.code) target.ws.lobbyCode = null;
+        sendJson(target.ws, { type: 'LOBBY_KICKED', roomCode: lobby.code, roomName: lobby.name });
+        lobby.lastActiveAt = Date.now();
+        broadcastLobbyState(lobby);
+        break;
+      }
+
+      case 'LOBBY_CHAT': {
+        const lobby = ws.lobbyCode ? lobbies.get(ws.lobbyCode) : null;
+        if (!lobby) return;
+        if (!checkChatRateLimit(ws)) {
+          sendJson(ws, { type: 'ERROR', code: 'CHAT_RATE_LIMIT' });
+          return;
+        }
+        const text = filterChatText(msg.text);
+        if (!text) return;
+        const entry = {
+          senderId: ws.clientId,
+          name: ws.playerName,
+          profile: ws.playerProfile,
+          text,
+          ts: Date.now()
+        };
+        lobby.chat.push(entry);
+        if (lobby.chat.length > 30) lobby.chat.shift();
+        lobby.lastActiveAt = Date.now();
+        const raw = JSON.stringify({ type: 'LOBBY_CHAT', roomCode: lobby.code, ...entry });
+        for (const m of lobby.members.values()) sendRaw(m.ws, raw);
+        break;
+      }
+
+      case 'LOBBY_DUEL_INVITE': {
+        const lobby = ws.lobbyCode ? lobbies.get(ws.lobbyCode) : null;
+        if (!lobby) return;
+        const targetId = String(msg.targetId || '');
+        if (!targetId || targetId === ws.clientId) return;
+        const from = lobby.members.get(ws.clientId);
+        const to = lobby.members.get(targetId);
+        if (!from || !to) return;
+        if (from.status === 'playing' || to.status === 'playing') {
+          sendJson(ws, { type: 'ERROR', code: 'PLAYER_BUSY' });
+          return;
+        }
+        const inviteId = `di_${Date.now()}_${Math.floor(Math.random() * 999)}`;
+        lobby.pendingDuels.set(inviteId, {
+          id: inviteId,
+          fromId: from.id,
+          fromName: from.name,
+          toId: to.id,
+          toName: to.name,
+          createdAt: Date.now()
+        });
+        lobby.lastActiveAt = Date.now();
+        sendJson(to.ws, {
+          type: 'LOBBY_DUEL_INVITED',
+          inviteId,
+          roomCode: lobby.code,
+          fromId: from.id,
+          fromName: from.name
+        });
+        sendJson(from.ws, {
+          type: 'LOBBY_DUEL_SENT',
+          inviteId,
+          toName: to.name
+        });
+        break;
+      }
+
+      case 'LOBBY_DUEL_ACCEPT': {
+        const lobby = ws.lobbyCode ? lobbies.get(ws.lobbyCode) : null;
+        if (!lobby) return;
+        const inviteId = String(msg.inviteId || '');
+        const inv = lobby.pendingDuels.get(inviteId);
+        if (!inv || inv.toId !== ws.clientId) return;
+        lobby.pendingDuels.delete(inviteId);
+        const from = lobby.members.get(inv.fromId);
+        const to = lobby.members.get(inv.toId);
+        if (!from || !to || from.status === 'playing' || to.status === 'playing') {
+          sendJson(ws, { type: 'ERROR', code: 'PLAYER_BUSY' });
+          return;
+        }
+        if (from.ws.roomCode) cleanupRoom(from.ws.roomCode);
+        if (to.ws.roomCode) cleanupRoom(to.ws.roomCode);
+        const room = createRoom(from.ws, !!lobby.passWalls, '', lobby.name);
+        to.ws.roomCode = room.code;
+        to.ws.slot = 1;
+        room.players[1] = makePlayer(to.ws, 1);
+        lobby.lastActiveAt = Date.now();
+        startMatch(room, false);
+        break;
+      }
+
+      case 'LOBBY_DUEL_DECLINE': {
+        const lobby = ws.lobbyCode ? lobbies.get(ws.lobbyCode) : null;
+        if (!lobby) return;
+        const inviteId = String(msg.inviteId || '');
+        const inv = lobby.pendingDuels.get(inviteId);
+        if (!inv || inv.toId !== ws.clientId) return;
+        lobby.pendingDuels.delete(inviteId);
+        const from = lobby.members.get(inv.fromId);
+        if (from) sendJson(from.ws, { type: 'LOBBY_DUEL_DECLINED', toName: ws.playerName });
+        break;
+      }
+
       case 'CREATE_ROOM': {
         removeFromQueue(ws);
         if (ws.roomCode) cleanupRoom(ws.roomCode);
-        const room = createRoom(ws, !!msg.passWalls);
-        sendJson(ws, { type: 'ROOM_WAITING', roomCode: room.code, slot: 0, passWalls: room.passWalls });
+        const roomPw = String(msg.password || '').trim().slice(0, 16);
+        const roomName = String(msg.roomName || '').trim().slice(0, 28);
+        const room = createRoom(ws, !!msg.passWalls, roomPw, roomName);
+        sendJson(ws, { type: 'ROOM_WAITING', roomCode: room.code, roomName: room.name, slot: 0, passWalls: room.passWalls, hasPassword: !!room.password, password: room.password });
         break;
       }
 
@@ -537,6 +849,13 @@ wss.on('connection', (ws) => {
         if (!room || room.status !== 'waiting' || room.players[1]) {
           sendJson(ws, { type: 'ERROR', code: 'ROOM_UNAVAILABLE' });
           return;
+        }
+        if (room.password) {
+          const enteredPw = String(msg.password || '').trim().slice(0, 16);
+          if (enteredPw !== room.password) {
+            sendJson(ws, { type: 'ERROR', code: 'WRONG_PASSWORD' });
+            return;
+          }
         }
         ws.roomCode = code;
         ws.slot = 1;
@@ -718,6 +1037,7 @@ wss.on('connection', (ws) => {
 
   ws.on('close', () => {
     removeFromQueue(ws);
+    leaveLobby(ws);
     if (!ws.roomCode) return;
     const room = rooms.get(ws.roomCode);
     if (!room) return;
